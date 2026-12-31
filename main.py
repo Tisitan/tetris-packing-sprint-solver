@@ -49,13 +49,37 @@ for kind, rotations in enumerate(SHAPES.values()):
         REACH |= mask
         MOVES.append((mask, kind, impact(cells), cells))
 
+# For these six cells every possible neighbour is in REACH or past
+# the end of the board. Check for stranded cells once per pattern.
+CLOSE = sum(1 << (39 - i) for i in (1, 2, 12, 13, 14, 26))
 OPTIONS = {}
-TIGHT = {}
-LOOSE = {}
+SPACIOUS = {}
+
+
+def corner_moves(local):
+    fits = []
+    safe = []
+    for move in MOVES:
+        mask = move[0]
+        if local & mask == mask:
+            fits.append(move)
+            rest = local ^ mask
+            adjacent = (rest >> 1) | (rest << 1) | (rest >> 13) | (rest << 13)
+            if not (rest & CLOSE) & ~adjacent:
+                safe.append(move)
+    SPACIOUS[local] = fits
+    OPTIONS[local] = safe
+
+
+# At most one neighbour is present. Its bit length selects the
+# direction, with index 0 reserved for an isolated cell.
+TIGHT = [None] * 54
+LOOSE = [None] * 54
 NEIGHBOURS = sum(1 << (39 + d) for d in (-13, -1, 1, 13))
-SLOTS = [0] * 7
+# Bits 0..9 correspond to the ten leaf placements below, grouped by
+# letter. O uses a separate bit so an empty mask means we are done.
+SLOTS = (4, 1, 2, 1024, 56, 192, 768)
 SKIP = impact((39,))
-SIZES = [i.bit_count() for i in range(1024)]
 MODULUS = 1085
 
 
@@ -67,13 +91,10 @@ def build_leaves():
     # 3 0 D 2 7
     #     *
     # The remaining two cells either touch each other or both touch D.
-    pairs = ((1, 5), (0, 4), (2, 6), (0, 2), (1, 2), (0, 1),
+    pairs = ((0, 4), (2, 6), (1, 5), (0, 2), (1, 2), (0, 1),
              (1, 6), (0, 3), (2, 7), (1, 4))
-    kinds = [KIND[ch] for ch in 'ISZTTTJJLL']
+    kinds = [KIND[ch] for ch in 'SZITTTJJLL']
     masks = [(1 << a) | (1 << b) for a, b in pairs]
-    for i, k in enumerate(kinds):
-        SLOTS[k] |= 1 << i
-
     # Cells 0, 1, 2 have all their possible neighbours in the window.
     # If any is stranded, this move requires at least one spare cell.
     slots = []
@@ -109,8 +130,8 @@ def build_leaves():
             index = key % MODULUS
             assert tight[index] is None
             tight[index], loose[index] = value
-        TIGHT[1 << (39 + d)] = keys[-1], tight, subsets
-        LOOSE[1 << (39 + d)] = keys[-1], loose, subsets
+        TIGHT[40 + d] = keys[-1], tight, subsets
+        LOOSE[40 + d] = keys[-1], loose, subsets
 
     # An isolated cell has no legal placement.
     TIGHT[0] = LOOSE[0] = (0, [0], ())
@@ -120,88 +141,104 @@ def solve(rows, pieces):
     # Share offsets between the bitboard and the output. Three empty
     # rows of padding keep all shifts nonnegative for upward placements.
     separator = '\n' + ' ' * (12 - len(rows[0]))
-    grid = bytearray(' ' * 39 + separator.join(rows) + '\n', 'ascii')
-    binary = grid.translate(TO_BINARY)[::-1]
+    grid = bytearray(' ' * 39 + separator.join(rows), 'ascii')
+    binary = grid[::-1].translate(TO_BINARY)
     free = int(binary, 2)
-    degrees = 4 * UNITS + int(binary, 16) * DELTA
     spare = free.bit_count() - 4 * len(pieces)
     if spare < 0:
         return None
-    ids = [[], [], [], [], [], [], []]
+
+    # The search breaks ties at the high end of the board. Start on
+    # the less open side, measured by counting 2x2 squares in each half.
+    # The centre of a square is seven bit positions past its first cell.
+    pairs = free & (free >> 1)
+    squares = pairs & (pairs >> 13)
+    turn = 2 * (squares >> ((len(grid) + 25) // 2)).bit_count() > squares.bit_count()
+    if turn:
+        grid[39:] = grid[:38:-1]
+        binary = grid[::-1].translate(TO_BINARY)
+        free = int(binary, 2)
+    degrees = 4 * UNITS + int(binary, 16) * DELTA
+    # Each stack node carries the change to the available-slot mask
+    # when we take that piece. Only the last copy clears any bits.
+    stacks = [None] * 7
+    available = 0
     for ch, label in zip(pieces, IDS):
-        ids[KIND[ch]].append(label)
-    counts = list(map(len, ids))
+        k = KIND[ch]
+        tail = stacks[k]
+        stacks[k] = tail, label, 0 if tail else SLOTS[k]
+        available |= SLOTS[k]
     if not spare:
         # A T contributes one extra or one fewer black cell. All other
         # tetrominoes cover exactly two of each colour.
         delta = abs((free & CHECKER).bit_count() - 2 * len(pieces))
-        tees = counts[KIND['T']]
+        tees = pieces.count('T')
         if delta > tees or (tees - delta) & 1:
             return None
     # For very small problems the corner search alone is cheap enough
     # to avoid setting up the leaf tables.
     high = HIGH if len(pieces) > 2 else 0
-    if high and not TIGHT:
+    if high and TIGHT[0] is None:
         build_leaves()
-    available = 0
-    for k in range(7):
-        if counts[k]:
-            available |= SLOTS[k]
 
-    def search(board, degrees, holes, left, available):
-        if not left:
+    def search(board, degrees, holes, available):
+        if not available:
             return True
         ends = degrees & high
         if ends:
             best = 11
             tables = LOOSE if holes else TIGHT
-            while ends:
+            while True:
                 shift, bit = END_INFO[ends.bit_length()]
                 window = board >> shift
-                reach, cache, subsets = tables[window & NEIGHBOURS]
+                reach, cache, subsets = tables[(window & NEIGHBOURS).bit_length()]
                 legal = cache[(window & reach) % MODULUS] & available
                 if not legal:
                     if not holes:
                         return False
-                    return search(board ^ (1 << (shift + 39)),
-                                  degrees - (SKIP << (4 * shift)),
-                                  holes - 1, left, available)
-                size = SIZES[legal]
+                    moves, pos = (), shift
+                    break
+                size = legal.bit_count()
                 if size < best:
                     moves, pos = subsets[legal], shift
-                    best = size
                     if size == 1:
                         break
+                    best = size
+                if ends == bit:
+                    break
                 ends ^= bit
         else:
             # The last free cell must be last in its placement.
             pos = board.bit_length() - 40
             local = (board >> pos) & REACH
-            moves = OPTIONS.get(local)
+            cache = SPACIOUS if holes else OPTIONS
+            moves = cache.get(local)
             if moves is None:
-                OPTIONS[local] = moves = [m for m in MOVES if local & m[0] == m[0]]
+                corner_moves(local)
+                moves = cache[local]
         offset = 4 * pos
         for mask, k, effect, cells in moves:
-            n = counts[k]
-            if n:
-                counts[k] = n - 1
-                remaining = available if n > 1 else available ^ SLOTS[k]
+            top = stacks[k]
+            if top:
+                stacks[k], label, change = top
                 if search(board ^ (mask << pos), degrees - (effect << offset),
-                          holes, left - 1, remaining):
+                          holes, available ^ change):
                     a, b, c, d = cells
-                    grid[pos + a] = grid[pos + b] = grid[pos + c] = grid[pos + d] = ids[k].pop()
+                    grid[pos + a] = grid[pos + b] = grid[pos + c] = grid[pos + d] = label
                     return True
-                counts[k] = n
+                stacks[k] = top
         # This alternative also applies at corners, even if pieces fit.
         if holes:
             return search(board ^ (1 << (pos + 39)), degrees - (SKIP << offset),
-                          holes - 1, left, available)
+                          holes - 1, available)
         return False
 
-    success = search(free, degrees, spare, len(pieces), available)
+    success = search(free, degrees, spare, available)
     del search  # Release the recursive closure and its board immediately.
     if success:
-        return bytes(grid).replace(b' ', b'')
+        if turn:
+            grid[39:] = grid[:38:-1]
+        return bytes(grid).replace(b' ', b'') + b'\n'
     return None
 
 

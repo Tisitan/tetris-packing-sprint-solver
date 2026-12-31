@@ -15,16 +15,24 @@ writes all packings to `<id>.out` in order, without separators. Labels
 
 ## Search
 
-A padded integer bitboard tracks free cells. Shifts find isolated cells
-and cells with one free neighbor. Isolated cells consume the spare-cell
-budget. At a one-neighbor cell, the piece must use that edge. A local
-lookup and a bit count rank these cells by how many placements remain.
-If there are none of these cells, the search selects the first free cell.
+A padded integer bitboard tracks free cells. The solver uses the number
+of open 2×2 squares in each half to decide whether to turn the board
+180 degrees. This favors starting on the more constrained side.
+
+A second integer stores four bits per cell. Subtracting a placement's
+precomputed effect updates all neighbor counts at once. The high bits
+identify isolated cells and cells with just one free neighbor. Isolated
+cells consume the spare-cell budget. A piece covering a one-neighbor cell
+must use that edge. A local lookup and a bit count select the cell with
+the fewest options. With no such cells the search takes the last free
+cell in reading order.
 
 At the selected cell, the search tries every fitting rotation of each
 available shape and, whenever the budget allows, leaving the cell empty.
-These choices cover every possible packing. Equal letters share a count
-until a solution is found. Fixed traversal order makes output deterministic.
+When all free cells must be covered, the solver discards moves that
+strand a nearby cell. Equal letters share a stack of labels, so the
+search never branches on which identical copy to use. Fixed traversal
+order makes output deterministic.
 There are no search cutoffs. The competition guarantees solvable inputs.
 For an impossible board, `solve(rows, pieces)` returns `None`.
 
